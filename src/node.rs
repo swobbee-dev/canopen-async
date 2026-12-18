@@ -16,6 +16,7 @@ use crate::emcy::EmcyMonitor;
 use crate::frame::{self, CobId, NmtCommand, NmtState};
 use crate::heartbeat::HeartbeatMonitor;
 use crate::pdo::PdoConfig;
+use crate::pacing::TxKind;
 use crate::{EmcyMessage, SdoClient, SdoError};
 
 /// A frame classified against one node's predefined connection set.
@@ -112,7 +113,7 @@ impl<M: RawMutex, FRAME: Frame, TX: CanTx<Frame = FRAME>> NodeClient<M, FRAME, T
     /// than the producer's own period.
     pub async fn send_sync(&self) -> Result<(), TX::Error> {
         let frame = FRAME::new(Id::Standard(StandardId::new(0x080).unwrap()), &[]).unwrap();
-        self.sdo.transmit_raw(&frame).await
+        self.sdo.transmit_raw(TxKind::Sync, &frame).await
     }
 
     /// Transmit an RPDO to this node (COB-ID 0x200/0x300/0x400/0x500 +
@@ -123,7 +124,7 @@ impl<M: RawMutex, FRAME: Frame, TX: CanTx<Frame = FRAME>> NodeClient<M, FRAME, T
         }
         let cob_id = 0x100 * (num as u16 + 1) + self.node_id as u16;
         let frame = FRAME::new(Id::Standard(StandardId::new(cob_id).unwrap()), data).unwrap();
-        self.sdo.transmit_raw(&frame).await.map_err(SdoError::TxError)
+        self.sdo.transmit_raw(TxKind::Rpdo, &frame).await.map_err(SdoError::TxError)
     }
 
     /// Reconfigure one of the node's transmit PDOs (the PDOs it sends) via
