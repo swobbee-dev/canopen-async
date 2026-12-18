@@ -500,10 +500,7 @@ fn read_block_honours_a_client_blksize_override() {
     // bursts within what the channel.
     let payload: Vec::<u8> = (1..=60u8).collect();
     let mut h = Harness::new();
-    h.client.use_overrides(SdoOverrides {
-        read_blksize: Some(4),
-        write_segment_delay: None,
-    });
+    h.client.use_overrides(SdoOverrides::new().read_blksize(4));
     let mut buf = [0u8; 1000];
     let result = run_with_batches(&h, h.client.read_block(IDX, SUB, &mut buf, true), block_upload_batches_of(&payload, 4));
 

@@ -13,6 +13,8 @@
 //! - NMT master commands, SYNC production, RPDO transmission
 //!   ([`NodeClient::send_nmt`] / [`send_sync`](NodeClient::send_sync) /
 //!   [`send_rpdo`](NodeClient::send_rpdo))
+//! - [`SdoOverrides`] / [`TxGaps`]: workarounds for slow CAN servers;
+//!   block reads + minimum delay before frame [`TxKind`] client sends
 //!
 //! The library is transport-agnostic over the async [`embedded_can`] traits
 //! and executor-agnostic (no embassy executor required; timeouts use
@@ -26,6 +28,7 @@ mod emcy;
 mod frame;
 mod heartbeat;
 mod node;
+mod pacing;
 pub mod pdo;
 mod protocol;
 mod sdo;
@@ -52,6 +55,7 @@ pub use emcy::{EmcyMessage, EmcyMonitor};
 pub use frame::{NmtCommand, NmtState};
 pub use heartbeat::HeartbeatMonitor;
 pub use node::{NodeClient, NodeEvent};
+pub use pacing::{TxGaps, TxKind};
 pub use pdo::{PdoConfig, PdoMappingEntry, PdoPayload, PdoSlot};
 pub use protocol::{BlockAck, BlockInit, BlockUploadInit, BlockUploadSegment, Segment};
 pub use sdo::{SdoClient, SdoError, SeekFrom, StreamReader, StreamSeeker, SdoOverrides};
