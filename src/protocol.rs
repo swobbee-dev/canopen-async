@@ -34,6 +34,25 @@ pub(crate) enum Pending {
     BlockUploadEndWait,
 }
 
+/// matching machine, to match Ok reply to correct index/sub from client's TX
+impl Pending {
+    fn multiplexer(self) -> Option<(u16, u8)> {
+        match self {
+            Pending::ExpeditedRead { index, sub }
+            | Pending::ExpeditedWrite { index, sub }
+            | Pending::SegmentedDownloadInit { index, sub }
+            | Pending::BlockDownloadInitiate { index, sub }
+            | Pending::BlockUploadInitiate { index, sub } => Some((index, sub)),
+            Pending::UploadSegment { .. }
+            | Pending::DownloadSegment { .. }
+            | Pending::BlockDownloadAck
+            | Pending::BlockDownloadEnd
+            | Pending::BlockUploadActive
+            | Pending::BlockUploadEndWait => None,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Segment {
@@ -309,13 +328,27 @@ pub(crate) fn parse_response(pending: Pending, data: &[u8]) -> Result<ParseOutco
     }
 }
 
-/// Whether a response's command specifier can belong to the pending request.
+/// Whether a response can belong to the pending request.
 ///
 /// Used to ignore stale or duplicated frames instead of letting them consume
-/// the pending state, which would turn the real response into a timeout.
-/// Matching is by server command specifier class (upper 3 bits); an abort
-/// (0x80) applies to any pending request.
-pub(crate) fn response_matches(pending: Pending, command: u8) -> bool {
+/// the pending state, which would fail the request or turn the real response
+/// into a timeout. Matching is by server command specifier class (upper 3 bits)
+/// and, for requests whose response carries it, by index/sub-index.
+///
+/// An abort (0x80) for another object is ignored, except mid-transfer
+/// (object not tracked). 0x0000:00 is accepted as "not specified".
+pub(crate) fn response_matches(pending: Pending, data: &[u8]) -> bool {
+    let Some(&command) = data.first() else {
+        return false; // Empty frame is never a valid SDO response
+    };
+    // Too short to carry index/sub-index: left for `parse_response` to reject
+    if let (Some((index, sub)), Some(mux)) = (pending.multiplexer(), data.get(1..4)) {
+        let same_object = check_multiplexer(data, index, sub).is_ok();
+        let unspecified_abort = command == 0x80 && mux == [0, 0, 0];
+        if !same_object && !unspecified_abort {
+            return false;
+        }
+    }
     if command == 0x80 {
         return true;
     }

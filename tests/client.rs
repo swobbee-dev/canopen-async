@@ -8,9 +8,9 @@ use core::cell::RefCell;
 use std::rc::Rc;
 use std::vec::Vec;
 
-use canopen_async::{SdoClient, SdoError, SdoOverrides};
+use canopen_async::{SdoClient, SdoError, SdoOverrides, SeekFrom, StreamReader, StreamSeeker};
 use common::{MockTx, TestFrame};
-use embassy_time::Duration;
+use embassy_time::{Duration, Instant, Timer};
 use embedded_can::{Frame, Id, StandardId};
 use futures::executor::block_on;
 use futures::join;
@@ -73,7 +73,7 @@ where
         while batches.peek().is_some() {
             let tx_count = harness.sent.borrow().len();
             if tx_count > seen_tx {
-                seen_tx = tx_count;
+                seen_tx += 1;
                 for resp in batches.next().unwrap() {
                     harness.client.process_frame(&resp);
                 }
@@ -292,6 +292,68 @@ fn stale_frame_does_not_eat_pending_request() {
     assert_eq!(result.unwrap(), 0x1234);
 }
 
+/// Server response frame for an object other than the test one.
+fn other_object_response(cs: u8, tail: [u8; 4]) -> TestFrame {
+    Harness::raw_response(&[cs, 0x34, 0x12, SUB, tail[0], tail[1], tail[2], tail[3]])
+}
+
+#[test]
+fn late_read_reply_for_another_object_is_ignored() {
+    // Regression: only the command specifier was compared, so a late reply to
+    // an earlier, timed out read failed the current one with InvalidResponse.
+    let h = Harness::new();
+    let result = run_with_batches(
+        &h,
+        h.client.read_expedited(IDX, SUB),
+        vec![vec![
+            other_object_response(0x4B, [0xFF, 0xFF, 0, 0]),
+            Harness::response(0x4B, [0x34, 0x12, 0, 0]),
+        ]],
+    );
+    assert_eq!(result.unwrap(), 0x1234);
+}
+
+#[test]
+fn late_write_ack_for_another_object_is_ignored() {
+    let h = Harness::new();
+    let result = run_with_batches(
+        &h,
+        h.client.write_expedited(IDX, SUB, &[1]),
+        vec![vec![other_object_response(0x60, [0; 4]), Harness::response(0x60, [0; 4])]],
+    );
+    result.unwrap();
+    // The request was not given up: no abort sent
+    assert_eq!(h.sent_payloads().len(), 1);
+}
+
+#[test]
+fn late_abort_for_another_object_is_ignored() {
+    let h = Harness::new();
+    let result = run_with_batches(
+        &h,
+        h.client.write_expedited(IDX, SUB, &[1]),
+        vec![vec![
+            other_object_response(0x80, 0x0602_0000u32.to_le_bytes()),
+            Harness::response(0x60, [0; 4]),
+        ]],
+    );
+    result.unwrap();
+}
+
+#[test]
+fn abort_for_this_or_unspecified_object_fails_the_request() {
+    let code = 0x0602_0000u32.to_le_bytes();
+    for abort in [
+        Harness::response(0x80, code),
+        // Object not specified by the server: 0x0000:00
+        Harness::raw_response(&[0x80, 0, 0, 0, code[0], code[1], code[2], code[3]]),
+    ] {
+        let h = Harness::new();
+        let result = run_with_responses(&h, h.client.read_expedited(IDX, SUB), vec![abort]);
+        assert_eq!(result.unwrap_err(), SdoError::SdoAbort(0x0602_0000));
+    }
+}
+
 mod typed {
     use super::*;
     use canopen_async::{Domain, SdoEntry, VisibleString};
@@ -500,10 +562,7 @@ fn read_block_honours_a_client_blksize_override() {
     // bursts within what the channel.
     let payload: Vec::<u8> = (1..=60u8).collect();
     let mut h = Harness::new();
-    h.client.use_overrides(SdoOverrides {
-        read_blksize: Some(4),
-        write_segment_delay: None,
-    });
+    h.client.use_overrides(SdoOverrides::new().read_blksize(4));
     let mut buf = [0u8; 1000];
     let result = run_with_batches(&h, h.client.read_block(IDX, SUB, &mut buf, true), block_upload_batches_of(&payload, 4));
 
@@ -547,4 +606,112 @@ fn read_block_without_size_uses_end_frame_n_bits() {
     assert_eq!(buf[..10], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     // The padding bytes must not leak into the buffer
     assert!(!buf[10..].contains(&0xEE));
+}
+
+/// In-memory stream for block downloads (no retransmission support).
+struct Bytes<'a>(&'a [u8]);
+impl<E> StreamReader<E> for Bytes<'_> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, SdoError<E>> {
+        let n = buf.len().min(self.0.len());
+        buf[..n].copy_from_slice(&self.0[..n]);
+        self.0 = &self.0[n..];
+        Ok(n)
+    }
+}
+impl<E> StreamSeeker<E> for Bytes<'_> {
+    async fn seek(&mut self, _: SeekFrom) -> Result<u64, SdoError<E>> { unimplemented!() }
+}
+
+#[test]
+fn block_download_segments_wait_for_block_segment_gap() {
+    // 4 segments in one sub-block, sent with no reply in between:
+    // if unpaced - the whole transfer takes less than 1 ms. Here - each segment waits 5ms.
+    let mut h = Harness::new();
+    h.client.use_overrides(SdoOverrides::new().block_segment_gap(Duration::from_millis(5)));
+    let batches = vec![
+        vec![Harness::response(0xA0, [4, 0, 0, 0])], // initiate ok, blksize 4
+        vec![], vec![], vec![],                      // segments 1..3
+        vec![Harness::raw_response(&[0xA2, 4, 4, 0, 0, 0, 0, 0])], // ack 1..4
+        vec![Harness::raw_response(&[0xA1, 0, 0, 0, 0, 0, 0, 0])], // end ok
+    ];
+    let start = Instant::now();
+    run_with_batches(&h, h.client.write_block(IDX, SUB, &mut Bytes(&[0; 28]), 28, false), batches).unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(20), "took {:?}", start.elapsed());
+}
+
+#[test]
+fn late_replies_during_gap_are_not_taken_for_the_next_request() {
+    // Regression: a late reply restarts the gap. The wait before arming ended
+    // at the old deadline, and the rest of the gap was waited out with
+    // the request armed but not sent: a second late reply completed it.
+    const GAP: Duration = Duration::from_millis(100);
+    let tx = MockTx::default();
+    let sent = tx.sent.clone();
+    let mut client = SdoClient::new(NODE_ID, tx, Duration::from_millis(500)).unwrap();
+    client.use_overrides(SdoOverrides::new().tx_gap(GAP));
+    let ack = Harness::response(0x60, [0; 4]);
+
+    // Traffic on the link: the gap starts here
+    client.process_frame(&ack);
+    let start = Instant::now();
+    let server = async {
+        Timer::at(start + Duration::from_millis(50)).await;
+        client.process_frame(&ack); // moves the deadline from 100 to 150 ms
+        Timer::at(start + Duration::from_millis(120)).await;
+        assert!(sent.borrow().is_empty(), "sent before the link was quiet");
+        let last_reply = Instant::now();
+        client.process_frame(&ack); // moves the deadline to 220 ms
+        while sent.borrow().is_empty() {
+            futures_ext::yield_once().await;
+        }
+        assert!(last_reply.elapsed() >= GAP);
+        // The real answer: the server rejects the write
+        client.process_frame(&Harness::response(0x80, 0x0800_0022u32.to_le_bytes()));
+    };
+    let (result, ()) = block_on(async { join!(client.write_expedited(IDX, SUB, &[0]), server) });
+    assert_eq!(result.unwrap_err(), SdoError::SdoAbort(0x0800_0022));
+}
+
+#[test]
+fn constant_replies_do_not_postpone_a_request_forever() {
+    // Replies keep coming faster than the gap (e.g. to a second master):
+    // the request goes out anyway once the client's timeout (100 ms) has passed.
+    let mut h = Harness::new();
+    h.client.use_overrides(SdoOverrides::new().tx_gap(Duration::from_millis(50)));
+    // Segment ack: never a valid reply to the write below
+    let noise = Harness::raw_response(&[0x20, 0, 0, 0, 0, 0, 0, 0]);
+
+    h.client.process_frame(&noise);
+    let start = Instant::now();
+    let server = async {
+        while h.sent.borrow().is_empty() && start.elapsed() < Duration::from_secs(2) {
+            h.client.process_frame(&noise);
+            Timer::after_millis(5).await;
+        }
+        let waited = start.elapsed();
+        h.client.process_frame(&Harness::response(0x60, [0; 4]));
+        waited
+    };
+    let (result, waited) =
+        block_on(async { join!(h.client.write_expedited(IDX, SUB, &[0]), server) });
+    result.unwrap();
+    assert!(waited >= Duration::from_millis(100), "took {waited:?}");
+    assert!(waited < Duration::from_secs(2), "request was never sent");
+}
+
+#[test]
+fn block_upload_frames_wait_for_tx_gap() {
+    // The start, sub-block ack and end confirmation frames each wait 5 ms
+    // after the server's last frame. The initiate finds the link quiet.
+    let mut h = Harness::new();
+    h.client.use_overrides(SdoOverrides::new().tx_gap(Duration::from_millis(5)));
+    let mut buf = [0u8; 32];
+    let start = Instant::now();
+    run_with_batches(
+        &h,
+        h.client.read_block(IDX, SUB, &mut buf, true),
+        block_upload_batches(0xC6, 10u32.to_le_bytes()),
+    )
+    .unwrap();
+    assert!(start.elapsed() >= Duration::from_millis(15), "took {:?}", start.elapsed());
 }

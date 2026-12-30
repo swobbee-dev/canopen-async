@@ -3,10 +3,10 @@
 
 mod common;
 
-use canopen_async::{EmcyMessage, NmtState, NodeClient, NodeEvent, PdoConfig, PdoMappingEntry};
+use canopen_async::{EmcyMessage, NmtCommand, NmtState, NodeClient, NodeEvent, PdoConfig, PdoMappingEntry, SdoOverrides};
 use common::{MockTx, TestFrame};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_time::Duration;
+use embassy_time::{Duration, Instant};
 use embedded_can::{Frame, StandardId};
 use futures::FutureExt;
 use futures::executor::block_on;
@@ -142,6 +142,22 @@ fn sync_and_rpdo_transmission() {
     assert_eq!(frames[1].id, StandardId::new(0x211).unwrap().into());
     assert_eq!(frames[1].data, vec![0xAA, 0xBB]);
     assert_eq!(frames[2].id, StandardId::new(0x511).unwrap().into());
+}
+
+#[test]
+fn rpdo_waits_for_tx_gap_but_sync_and_nmt_do_not() {
+    const GAP: Duration = Duration::from_millis(50);
+    let mut client = client(0x11);
+    client.sdo.use_overrides(SdoOverrides::new().tx_gap(GAP));
+
+    let start = Instant::now();
+    block_on(client.send_sync()).unwrap();
+    block_on(client.send_nmt(NmtCommand::Start)).unwrap();
+    block_on(client.send_sync()).unwrap();
+    assert!(start.elapsed() < GAP, "took {:?}", start.elapsed());
+
+    block_on(client.send_rpdo(1, &[0xAA])).unwrap();
+    assert!(start.elapsed() >= GAP, "took {:?}", start.elapsed());
 }
 
 /// Drive a NodeClient future while acking every SDO download request the

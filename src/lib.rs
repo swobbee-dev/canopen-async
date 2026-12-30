@@ -13,6 +13,8 @@
 //! - NMT master commands, SYNC production, RPDO transmission
 //!   ([`NodeClient::send_nmt`] / [`send_sync`](NodeClient::send_sync) /
 //!   [`send_rpdo`](NodeClient::send_rpdo))
+//! - [`SdoOverrides`]: workarounds for slow CAN servers - sub-block size (reads)
+//!   and a minimum quiet time (delay) on the link before the client sends
 //!
 //! The library is transport-agnostic over the async [`embedded_can`] traits
 //! and executor-agnostic (no embassy executor required; timeouts use
@@ -26,6 +28,7 @@ mod emcy;
 mod frame;
 mod heartbeat;
 mod node;
+mod pacing;
 pub mod pdo;
 mod protocol;
 mod sdo;
